@@ -4,7 +4,10 @@
 
 환경변수:
   DATA_DIR          작업 큐 루트 (기본 /data)
-  NICE_ID, NICE_PW  나이스비즈라인 계정 (env_file 로만 주입; 코드·로그에 남기지 않음)
+  COMMON_KEY        공공데이터포털 공통 인증키 (env_file 로만 주입; 코드·로그에 남기지 않음)
+  BOLTA_API_KEY     볼타 API 키 (test_ 로 시작하면 시험 키, 과금 없음)
+  BOLTA_JOB_LIMIT   작업 한 건이 볼타에 쓸 수 있는 최대 금액(원). 0 이면 한도 없음
+  NICE_ID, NICE_PW  (예전 방식) 나이스비즈라인 계정
   MOCK_MODE=1       사이트 접속 없이 MockCollector 로 실행 (시험용)
   RETENTION_DAYS    끝난 작업 보관 일수 (기본 30)
   DEBUG_RETENTION_DAYS  debug/ 스크린샷 보관 일수 (기본 7)
@@ -53,8 +56,10 @@ def _load_cfg() -> dict:
         return yaml.safe_load(f)
 
 
-def run_job(store: J.JobStore, job: dict, cfg: dict, collector=None) -> str:
+def run_job(store: J.JobStore, job: dict, cfg: dict, collector=None, sources=None) -> str:
     """작업 하나 실행. 최종 상태 문자열을 반환."""
+    if (job.get("options") or {}).get("engine") == "v2":
+        return run_job_v2(store, job, sources=sources)
     job_id = job["id"]
     inp = store.input_path(job_id)
     opts_in = job.get("options") or {}
@@ -165,6 +170,172 @@ def run_job(store: J.JobStore, job: dict, cfg: dict, collector=None) -> str:
     store.finish(job_id, status, counts=counts,
                  stop_reason=stop_reason_text(last_error_msg) if status == J.STOPPED else "")
     return status
+
+
+# ──────────────────────────── v2: 공공데이터로 추리고 볼타로 조회 ────────────────────────────
+def build_sources():
+    """환경변수의 인증키로 출처를 만든다. MOCK_MODE=1 이면 모의 출처."""
+    from ..core.funnel import Sources
+    if os.environ.get("MOCK_MODE") == "1":
+        from ..sources import mock as M
+        return Sources(nts=M.MockNts(), comwel=M.MockComwel(), nps=M.MockNps(), fsc=M.MockFsc(),
+                       bolta=M.MockBolta())
+    from ..sources.base import Http
+    from ..sources.bolta import Bolta
+    from ..sources.comwel import Comwel
+    from ..sources.fsc import Fsc
+    from ..sources.nps import Nps
+    from ..sources.nts import NtsStatus
+    common = os.environ.get("COMMON_KEY", "").strip()
+    bolta_key = os.environ.get("BOLTA_API_KEY", "").strip()
+    pub = Http(min_interval=_env_float("PUBLIC_API_INTERVAL", 0.1), secrets=(common,))
+    return Sources(nts=NtsStatus(common, pub), comwel=Comwel(common, pub), nps=Nps(common, pub),
+                   fsc=Fsc(common, pub),
+                   bolta=Bolta(bolta_key, Http(min_interval=0.25, secrets=(bolta_key,))))
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+_STOP_REASON = {"quota": "외부 자료의 호출 한도에 닿아", "balance": "볼타 포인트 잔액이 부족해",
+                "budget": "정해 둔 비용 한도에 닿아"}
+
+
+def run_job_v2(store: J.JobStore, job: dict, sources=None) -> str:
+    import json
+
+    from ..core import funnel as F
+    from ..excelio.writer_v2 import criteria_text, write_tm_results
+
+    job_id = job["id"]
+    opts = job.get("options") or {}
+    criteria = F.Criteria.from_dict(opts.get("criteria"))
+    tag = f"[{job_id}]"
+
+    def say(level: str, msg: str) -> None:
+        store.append_log(job_id, f"{now_seoul().strftime('%m-%d %H:%M:%S')}  [{level}] {redact(msg)}")
+
+    try:
+        companies = read_company_list(store.input_path(job_id))
+    except Exception as e:
+        say("error", f"입력 엑셀 읽기 실패: {e}")
+        store.finish(job_id, J.ERROR, error=redact(f"입력 읽기 실패: {e}"))
+        return J.ERROR
+    if not companies:
+        store.finish(job_id, J.ERROR, error="입력이 비어 있음")
+        return J.ERROR
+    store.set_input_total(job_id, len(companies))
+
+    sp = store.state_path(job_id)
+    try:
+        with open(sp, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = F.new_state()
+
+    def save() -> None:
+        tmp = sp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp, sp)
+
+    src = sources or build_sources()
+    stop_check = lambda: store.stop_requested(job_id)       # noqa: E731
+    last_save = [0.0]
+
+    def pump(events, phase: str) -> None:
+        for ev in events:
+            if ev["type"] == "log":
+                say(ev["level"], ev["message"])
+                if ev["level"] != "info" or "끝" in ev["message"]:
+                    log.info("%s %s", tag, redact(ev["message"]))
+            elif time.time() - last_save[0] > 2:
+                store.update_progress(job_id, ev["current"], ev["total"], ev["name"])
+                last_save[0] = time.time()
+
+    def write(phase_label: str) -> None:
+        write_tm_results(store.result_path(job_id), state, criteria, {"phase_label": phase_label})
+
+    def close(status: str, phase: str, label: str, **kw) -> str:
+        counts = F.summary_counts(state)
+        try:
+            write(label)
+        except Exception as e:
+            say("error", f"결과 저장 실패: {e}")
+            store.finish(job_id, J.ERROR, error=redact(f"결과 저장 실패: {e}"))
+            return J.ERROR
+        store.set_fields(job_id, phase=phase, cost_estimate=F.estimate_cost(state))
+        say("info", f"작업 종료 - 상태 {status}, 통과 {counts['passed']}곳, 볼타 조회 {counts['bolta_done']}건, "
+                    f"사용 {counts['cost']:,}원")
+        store.finish(job_id, status, counts=counts, **kw)
+        return status
+
+    def interrupted(phase: str, label: str) -> str | None:
+        if store.cancel_requested(job_id):
+            return close(J.CANCELED, phase, label)
+        if store.pause_requested(job_id):
+            return close(J.PAUSED, phase, label)
+        return None
+
+    def stopped(e: "F.Stop", phase: str, label: str) -> str:
+        say("error", f"멈춤: {e.reason}")
+        if e.kind == "config":
+            close(J.ERROR, phase, label)
+            store.finish(job_id, J.ERROR, error="서버 계정 미설정: 인증키를 확인해 주세요")
+            return J.ERROR
+        # 한도 초과는 시간이 지나면 풀리므로 안전 정지(자동 재시작), 잔액·비용 한도는 사람이 풀어야 한다
+        status = J.STOPPED if e.kind == "quota" else J.PAUSED
+        return close(status, phase, label, stop_reason=_STOP_REASON.get(e.kind, ""))
+
+    try:
+        if not state.get("stage1_done"):
+            store.set_fields(job_id, phase="stage1")
+            say("info", f"작업 시작 - {len(companies)}건, 조건: {criteria_text(criteria)}, "
+                        f"소유자 {job.get('owner_email', '')}")
+            try:
+                pump(F.run_stage1(companies, criteria, src, state, stop_check, save), "stage1")
+            except F.Stop as e:
+                return stopped(e, "stage1", "1단계 진행 중 멈춤")
+            if not state.get("stage1_done"):
+                return interrupted("stage1", "1단계 진행 중 멈춤") or close(J.PAUSED, "stage1", "1단계 진행 중 멈춤")
+
+        job = store.get(job_id) or job
+        estimate = F.estimate_cost(state)
+        mode = opts.get("bolta_mode", "confirm")
+        if estimate == 0 or mode == "none" or job.get("skip_bolta"):
+            c = F.summary_counts(state)
+            store.update_progress(job_id, c["total"], c["total"], "완료")
+            return close(J.DONE, "done", "완료" if state["stage2"] else "1단계까지 완료 (볼타 조회 없음)")
+        auto_ok = mode == "auto" and estimate <= int(opts.get("auto_limit") or 0)
+        if not (job.get("approved") or auto_ok):
+            say("info", f"비용 확인 대기 - 통과 {len(F.passed_brns(state))}곳, 볼타 조회 예상 최대 {estimate:,}원")
+            return close(J.AWAITING, "awaiting", "1단계 완료, 볼타 조회 전")
+
+        store.set_fields(job_id, phase="stage2")
+        say("info", f"2단계 시작 - 볼타 조회 {estimate // 90}건, 예상 최대 {estimate:,}원")
+        limit = opts.get("max_cost") or _env_int("BOLTA_JOB_LIMIT", 0) or None
+        try:
+            pump(F.run_stage2(src, state, stop_check, save, max_cost=limit), "stage2")
+        except F.Stop as e:
+            return stopped(e, "stage2", "2단계 진행 중 멈춤")
+        if F.estimate_cost(state) > 0:
+            return interrupted("stage2", "2단계 진행 중 멈춤") or close(J.PAUSED, "stage2", "2단계 진행 중 멈춤")
+        c = F.summary_counts(state)
+        store.update_progress(job_id, c["total"], c["total"], "완료")
+        return close(J.DONE, "done", "완료")
+    except Exception as e:
+        say("error", f"예상치 못한 오류: {e}")
+        store.append_log(job_id, redact(traceback.format_exc()))
+        try:
+            save()
+        except Exception:
+            pass
+        store.finish(job_id, J.ERROR, error=redact(e))
+        return J.ERROR
 
 
 def _match_fields(options: dict):

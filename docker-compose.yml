@@ -2,7 +2,7 @@
 #  - 서비스 이름은 nice- 접두사 (web/app/worker 같은 일반 이름 금지)
 #  - portal-net 에는 nice-web 하나만 붙인다. worker 는 자기 망(default)만.
 #  - ports: 를 열지 않는다 (게이트웨이가 portal-net 으로 nice-web:8501 에 접속)
-#  - 비밀값(NICE_ID/NICE_PW)은 .env(env_file) 로 nice-worker 에만 주입
+#  - 비밀값(COMMON_KEY/BOLTA_API_KEY)은 .env(env_file) 로 nice-worker 에만 주입
 services:
   nice-web:
     build: .
@@ -40,7 +40,7 @@ services:
     build: .
     image: nice-bizline:latest
     command: ["python", "-m", "nice_bizline.app.server.worker"]
-    env_file: .env                     # NICE_ID / NICE_PW
+    env_file: .env                     # COMMON_KEY / BOLTA_API_KEY (공공데이터·볼타 인증키)
     environment:
       DATA_DIR: /data
       TZ: Asia/Seoul
@@ -50,7 +50,7 @@ services:
     volumes:
       - nice-data:/data
     networks:
-      - default                        # 밖(NICE 사이트)으로는 이 망으로 나간다
+      - default                        # 밖(공공데이터·볼타 API)으로는 이 망으로 나간다
     shm_size: "1gb"                    # Chromium 은 /dev/shm 이 작으면 죽는다
     mem_limit: 2g                      # 1,000건 시험 후 실측 조정
     cpus: 1.0

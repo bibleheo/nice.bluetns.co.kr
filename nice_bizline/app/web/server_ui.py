@@ -24,6 +24,7 @@ from nice_bizline.app.core.timeutil import now_seoul
 from nice_bizline.app.excelio.reader import (inspect_columns,
                                              read_company_list)
 from nice_bizline.app.server import jobs as J
+from nice_bizline.app.sources.base import valid_brn
 
 PORTAL_URL = "https://portal.bluetns.co.kr/"
 PORTAL_LOGOUT_URL = "https://portal.bluetns.co.kr/logout"
@@ -31,7 +32,10 @@ PORTAL_LOGOUT_URL = "https://portal.bluetns.co.kr/logout"
 PORTAL_SYMBOL_PATH = Path(__file__).resolve().parent / "static" / "portal-symbol.svg"
 APP_NAME = "기업정보 조회"
 
-SEC_PER_COMPANY = 25            # 회사 1건당 20∼30초의 중간값
+SEC_PER_COMPANY = 25            # (예전 방식) 회사 1건당 20∼30초의 중간값
+SEC_STAGE1 = 2                  # 공공데이터 추리기: 회사 1건당 약 2초 (실제 키로 시험 후 조정)
+SEC_STAGE2 = 1                  # 볼타 조회: 회사 1건당 약 1초
+BOLTA_COST = 90                 # 볼타 상세 조회 1건(성공) 금액
 RETENTION_DAYS = 30
 TAB_JOBS, TAB_NEW = "작업 목록", "새 작업 등록"
 
@@ -44,9 +48,10 @@ STATUS = {
     J.CANCELED: dict(label="취소됨", color="gray", icon=":material/cancel:"),
     J.PAUSED: dict(label="일시정지 · 재개 가능", color="violet", icon=":material/pause:"),
     J.ERROR: dict(label="오류 · 시작 못 함", color="red", icon=":material/error:"),
+    J.AWAITING: dict(label="비용 확인 대기", color="orange", icon=":material/payments:"),
 }
 GROUPS = [
-    ("확인이 필요한 작업", (J.STOPPED, J.PAUSED, J.ERROR)),
+    ("확인이 필요한 작업", (J.AWAITING, J.STOPPED, J.PAUSED, J.ERROR)),
     ("진행 중", (J.RUNNING, J.PENDING)),
     ("끝난 작업", (J.DONE, J.CANCELED)),
 ]
@@ -55,12 +60,12 @@ INPUT_ERRORS = ("입력 읽기 실패", "입력이 비어 있음")
 ADMIN_ERRORS = ("서버 계정 미설정",)
 
 FIELD_USE = {
-    "회사명": "검색에 씁니다",
-    "사업자번호": "같은 회사인지 확인하는 데 씁니다",
-    "대표자명": "동명 회사 구분에 씁니다",
-    "주소": "동명 회사 구분에 씁니다",
+    "회사명": "조회한 상호와 같은지 확인하는 데 씁니다",
+    "사업자번호": "이 번호로 조회합니다",
+    "대표자명": "조회한 대표자와 같은지 확인하는 데 씁니다",
+    "주소": "결과 엑셀에 그대로 옮깁니다",
 }
-OPTIONAL_FIELDS = ("대표자명", "주소", "사업자번호")
+OPTIONAL_FIELDS = ("대표자명",)
 
 
 # ──────────────────────────────── 공통 ────────────────────────────────
@@ -100,8 +105,19 @@ def _md(text) -> str:
 
 
 # ── 숫자·시간 ──
+def _is_v2(job: dict) -> bool:
+    return (job.get("options") or {}).get("engine") == "v2"
+
+
+def _in_stage2(job: dict) -> bool:
+    return _is_v2(job) and job.get("phase") == "stage2"
+
+
 def _total(job: dict) -> int:
-    """입력 회사 수. 예전 작업은 input_total 이 없어 집계·진행값으로 대신한다."""
+    """입력 회사 수. 예전 작업은 input_total 이 없어 집계·진행값으로 대신한다.
+    볼타 조회 단계에서는 1단계를 통과한 회사 수."""
+    if _in_stage2(job):
+        return int((job.get("counts") or {}).get("passed") or (job.get("progress") or {}).get("total") or 0)
     return int(job.get("input_total") or (job.get("counts") or {}).get("total")
                or (job.get("progress") or {}).get("total") or 0)
 
@@ -113,13 +129,26 @@ def _done(job: dict) -> int:
         return int(p.get("current") or 0)
     if s == J.DONE:
         return _total(job)
+    if _in_stage2(job):
+        return int(c.get("bolta_done") or p.get("current") or 0)
     if "processed" in c:
         return int(c["processed"])
     return int(p.get("current") or 0)
 
 
 def _remaining_sec(job: dict) -> int:
-    return max(0, _total(job) - _done(job)) * SEC_PER_COMPANY
+    per = SEC_PER_COMPANY if not _is_v2(job) else SEC_STAGE2 if _in_stage2(job) else SEC_STAGE1
+    return max(0, _total(job) - _done(job)) * per
+
+
+def _phase_word(job: dict) -> str:
+    if not _is_v2(job):
+        return ""
+    return {"stage1": "1단계 추리기", "stage2": "2단계 볼타 조회"}.get(job.get("phase") or "stage1", "")
+
+
+def _won(n: int) -> str:
+    return f"{int(n):,}원"
 
 
 def _human(sec: int) -> str:
@@ -200,15 +229,16 @@ def render(cfg: dict) -> None:
         # 로그아웃은 직접 만들지 않고 포털 주소로 링크만 (같은 탭)
         st.html(f'<a class="nice-link" href="{PORTAL_LOGOUT_URL}" target="_self">로그아웃</a>')
         st.divider()
-        st.caption("NICE 계정은 한 곳에서만 접속되어, 작업을 등록 순서대로 1건씩 처리합니다.")
-        st.caption("수집은 서버가 대신 합니다. 탭을 닫아도 작업은 계속됩니다.")
+        st.caption("작업은 등록 순서대로 1건씩 처리합니다.")
+        st.caption("조회는 서버가 대신 합니다. 탭을 닫아도 작업은 계속됩니다.")
 
     flash = st.session_state.pop("_flash", None)
     if flash:
         st.toast(flash[0], icon=flash[1])
 
     st.html(header_html())
-    st.caption("회사 명단 엑셀을 올리면 NICE BizLINE에서 회사 정보를 모아 엑셀로 돌려드립니다.")
+    st.caption("회사 명단 엑셀을 올리면 공공데이터로 큰 회사만 추린 뒤, 볼타에서 대표번호와 상세 정보를 "
+               "받아 TM 리스트로 돌려드립니다.")
 
     # 탭 전환 요청은 탭 위젯을 만들기 전에만 반영할 수 있다
     goto = st.session_state.pop("_goto_tab", None)
@@ -344,6 +374,8 @@ def _job_row(store: J.JobStore, jobs: list[dict], job: dict, email: str) -> None
         label = meta["label"]
         if s == J.PENDING:
             label += f" · 앞에 {len(_ahead(jobs, job))}건"
+        elif s == J.RUNNING and _phase_word(job):
+            label = _phase_word(job)
         with c1:
             st.badge(label, icon=meta["icon"], color=meta["color"])
             if cancel_req:
@@ -359,6 +391,18 @@ def _job_row(store: J.JobStore, jobs: list[dict], job: dict, email: str) -> None
                 st.progress(min(1.0, done / total), text=f"{done:,} / {total:,} · 처리분 저장됨")
             elif s in (J.CANCELED, J.PAUSED):
                 st.caption(f"{done:,} / {total:,} · 처리분 저장됨")
+            elif s == J.AWAITING:
+                cc = job.get("counts") or {}
+                st.markdown(f"**통과 {cc.get('passed', 0):,}곳** :gray[/ 입력 {cc.get('total', total):,}]  \n"
+                            f"볼타 조회 최대 {_won(job.get('cost_estimate', 0))}")
+            elif s == J.DONE and _is_v2(job):
+                cc = job.get("counts") or {}
+                if cc.get("bolta_done"):
+                    st.markdown(f"**성공 {cc.get('success', 0):,}건** :gray[/ 입력 {cc.get('total', 0):,} · "
+                                f"{_won(cc.get('cost', 0))} 사용]")
+                else:
+                    st.markdown(f"**통과 {cc.get('passed', 0):,}곳** :gray[/ 입력 {cc.get('total', 0):,} · "
+                                "볼타 조회 없음]")
             elif s == J.DONE:
                 ok = (job.get("counts") or {}).get("success", 0)
                 st.markdown(f"**성공 {ok:,}건** :gray[/ 전체 {total:,}]")
@@ -381,6 +425,8 @@ def _job_row(store: J.JobStore, jobs: list[dict], job: dict, email: str) -> None
                 st.caption(f"{stop_at}재개 시 {_human(_remaining_sec(job))}")
             elif s == J.PAUSED:
                 st.caption(f"재개 시 {_human(_remaining_sec(job))}")
+            elif s == J.AWAITING:
+                st.caption("확인하면 볼타 조회를 시작합니다")
             elif s in (J.DONE, J.CANCELED) and _delete_date(job):
                 st.caption(f"{_delete_date(job)} 삭제")
 
@@ -393,7 +439,7 @@ def _job_row(store: J.JobStore, jobs: list[dict], job: dict, email: str) -> None
                 _primary_action(store, jobs, job, email, where="row")
 
         if mine:
-            with st.expander("자세히", expanded=s in (J.RUNNING, J.STOPPED)):
+            with st.expander("자세히", expanded=s in (J.RUNNING, J.STOPPED, J.AWAITING)):
                 _detail(store, jobs, job, email, cancel_req)
 
 
@@ -425,6 +471,9 @@ def _primary_action(store: J.JobStore, jobs: list[dict], job: dict, email: str, 
     if s in (J.PENDING, J.RUNNING):
         if st.button("멈춤", icon=":material/pause:", key=f"cancel_{k}"):
             confirm_stop(store, job, email)            # 일시정지 / 취소 / 계속 진행
+    elif s == J.AWAITING:
+        if st.button("비용 확인", icon=":material/payments:", type="primary", key=f"cost_{k}"):
+            confirm_cost(store, job, email)
     elif s in (J.STOPPED, J.PAUSED) or (s == J.ERROR and _error_kind(job) == "runtime"):
         _requeue_button(store, jobs, job, email, key=f"rq_{k}", primary=True)
     elif s == J.ERROR and _error_kind(job) == "input":
@@ -460,7 +509,8 @@ def _download_button(store: J.JobStore, job: dict, email: str, key: str,
     st.download_button(
         label, data=_read, icon=":material/download:",
         type="primary" if primary else "secondary",
-        file_name=f"{Path(job['name']).stem}_나이스비즈라인결과.xlsx",
+        file_name=(f"{Path(job['name']).stem}_TM리스트.xlsx" if _is_v2(job)
+                   else f"{Path(job['name']).stem}_나이스비즈라인결과.xlsx"),
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key=key, on_click=lambda jid=job["id"]: store.record_download(jid, email))
 
@@ -476,7 +526,10 @@ def _detail(store: J.JobStore, jobs: list[dict], job: dict, email: str, cancel_r
                 icon=":material/schedule:")
     elif s == J.RUNNING:
         now_name = _md((job.get("progress") or {}).get("name", ""))
-        body = (f"**서버가 수집하고 있습니다.**  \n{done:,} / {total:,}"
+        doing = {"stage1": "공공데이터로 조건에 맞는 회사를 추리고 있습니다.",
+                 "stage2": "추린 회사를 볼타에서 조회하고 있습니다."}.get(
+            job.get("phase") or "stage1" if _is_v2(job) else "", "서버가 수집하고 있습니다.")
+        body = (f"**{doing}**  \n{done:,} / {total:,}"
                 + (f" · 지금 {now_name}" if now_name else "")
                 + f" · {_clock(_remaining_sec(job))} 완료 예정. 창을 닫아도 계속됩니다.")
         if cancel_req:
@@ -484,6 +537,24 @@ def _detail(store: J.JobStore, jobs: list[dict], job: dict, email: str, cancel_r
         st.info(body, icon=":material/sync:")
         if not cancel_req:
             st.caption("\"멈춤\"을 누르면 일시정지하거나 취소할 수 있습니다. 지금 회사까지 처리하고 멈춥니다.")
+    elif s == J.AWAITING:
+        est = int(job.get("cost_estimate") or 0)
+        st.warning(f"**무료 추리기가 끝났습니다. 볼타 조회 비용을 확인해 주세요.**  \n"
+                   f"입력 {c.get('total', total):,}곳 중 **{c.get('passed', 0):,}곳**이 조건을 통과했습니다. "
+                   f"이 회사들을 볼타에서 조회하면 **최대 {_won(est)}**이 듭니다 (1건 {BOLTA_COST}원, "
+                   "볼타에 없는 번호는 과금되지 않습니다).  \n"
+                   "확인하기 전에는 비용이 들지 않습니다.", icon=":material/payments:")
+        _download_button(store, job, email, key=f"dl_detail_{jid}", primary=False,
+                         label="1단계 결과 먼저 받기")
+    elif s == J.DONE and _is_v2(job):
+        if c.get("bolta_done"):
+            st.success(f"**끝났습니다. 바로 쓸 수 있는 TM 리스트 {c.get('success', 0):,}건.**  \n"
+                       f"볼타 사용 금액 {_won(c.get('cost', 0))} · 결과 파일은 {_delete_date(job)}에 자동 삭제됩니다.",
+                       icon=":material/check_circle:")
+        else:
+            st.success(f"**끝났습니다. 조건을 통과한 회사 {c.get('passed', 0):,}곳.**  \n"
+                       f"볼타 조회는 하지 않았습니다 (대표번호 없음) · 결과 파일은 {_delete_date(job)}에 "
+                       "자동 삭제됩니다.", icon=":material/check_circle:")
     elif s == J.DONE:
         st.success(f"**끝났습니다. 쓸 수 있는 결과 {c.get('success', 0):,}건.**  \n"
                    f"결과 파일은 {_delete_date(job)}에 자동 삭제됩니다.",
@@ -516,9 +587,16 @@ def _detail(store: J.JobStore, jobs: list[dict], job: dict, email: str, cancel_r
                 "필요하면 이어서 할 수 있습니다.", icon=":material/cancel:")
         _requeue_button(store, jobs, job, email, key=f"rq_detail_{jid}", primary=False)
     elif s == J.PAUSED:
-        st.info(f"**일시정지한 작업입니다.**  \n처리한 {done:,}건은 저장되어 있습니다. "
-                f"\"이어서 재개\"를 누르면 {done + 1:,}번째 회사부터 계속합니다. "
-                "서버가 스스로 다시 시작하지는 않습니다.", icon=":material/pause:")
+        why = (job.get("stop_reason") or "").strip()
+        if why:
+            st.warning(f"**{why} 멈췄습니다.**  \n"
+                       + ("볼타 포인트를 충전한 뒤 " if "잔액" in why else "")
+                       + "\"이어서 재개\"를 누르면 멈춘 곳부터 계속합니다. 이미 조회한 회사는 다시 과금되지 않습니다.",
+                       icon=":material/pause_circle:")
+        else:
+            st.info(f"**일시정지한 작업입니다.**  \n처리한 {done:,}건은 저장되어 있습니다. "
+                    f"\"이어서 재개\"를 누르면 {done + 1:,}번째 회사부터 계속합니다. "
+                    "서버가 스스로 다시 시작하지는 않습니다.", icon=":material/pause:")
         if os.path.exists(store.result_path(jid)):
             _download_button(store, job, email, key=f"dl_detail_{jid}", primary=False,
                              label="지금까지 결과 받기")
@@ -537,7 +615,9 @@ def _detail(store: J.JobStore, jobs: list[dict], job: dict, email: str, cancel_r
         st.error(f"**시작하지 못했습니다:** {msg}" if kind != "runtime" else f"**{msg}**",
                  icon=":material/error:")
 
-    if c:
+    if c and _is_v2(job):
+        _counts_v2(job)
+    elif c:
         _counts(job)
 
     # 처음부터 다시 시작: 멈춰 있거나 끝난 작업만 (입력 파일 문제·서버 설정 오류는 제외)
@@ -545,7 +625,8 @@ def _detail(store: J.JobStore, jobs: list[dict], job: dict, email: str, cancel_r
         r1, r2 = st.columns([1.6, 4], vertical_alignment="center")
         if r1.button("처음부터 다시 시작", icon=":material/restart_alt:", key=f"restart_{jid}"):
             confirm_restart(store, job, email)
-        r2.caption("진행분을 지우고 1번째 회사부터 다시 합니다. 대조 기준을 바꿀 수 있습니다.")
+        r2.caption("진행분을 지우고 1번째 회사부터 다시 합니다."
+                   + ("" if _is_v2(job) else " 대조 기준을 바꿀 수 있습니다."))
 
     st.markdown("**진행 기록**")
     st.markdown(_humanize_log(store.tail_log(jid, 400), start=_parse_ts(job.get("created_at"))))
@@ -568,9 +649,38 @@ def _counts(job: dict) -> None:
     st.caption(f"처리 {_done(job):,}건 / 입력 {_total(job):,}건")
 
 
+def _counts_v2(job: dict) -> None:
+    c = job.get("counts") or {}
+    f = c.get("funnel") or {}
+    st.markdown(
+        f"**걸러진 모습** · 입력 {f.get('입력', 0):,} → 사업자번호 확인 {f.get('번호확인', 0):,} → "
+        f"휴폐업 빼고 {f.get('휴폐업제외후', 0):,} → **조건 통과 {f.get('통과', 0):,}**")
+    a, b = st.columns([1, 2.4], vertical_alignment="center")
+    with a:
+        if c.get("bolta_done"):
+            st.metric("바로 쓸 수 있는 결과", f"{c.get('success', 0):,}건")
+        else:
+            st.metric("조건 통과", f"{c.get('passed', 0):,}곳")
+        st.caption('결과 파일 "결과" 시트')
+    b.markdown(
+        f"**{c.get('ambiguous', 0):,}** 확인필요 · :gray[상호·대표자가 입력과 다름, \"확인필요\" 시트]  \n"
+        f"**{c.get('필터제외', 0):,}** 제외 · :gray[조건 미달·휴폐업, \"제외\" 시트에 사유]  \n"
+        f"**{c.get('not_found', 0) + c.get('error', 0):,}** 미발견·오류 · :gray[번호 오류 포함, \"미발견·오류\" 시트]  \n"
+        f"**{_won(c.get('cost', 0))}** 볼타 사용 · :gray[조회 {c.get('bolta_done', 0):,}건]")
+
+
 # ── 로그 → 사람이 읽는 문장 ──
 _LOG_RULES = [
     (re.compile(r"작업 시작"), lambda m: "작업 시작"),
+    (re.compile(r"휴폐업 확인 (\d+)건"), lambda m: f"휴폐업 확인 {int(m.group(1)):,}건"),
+    (re.compile(r"1단계 끝 - (.*)"), lambda m: f"1단계 끝 · {m.group(1)}"),
+    (re.compile(r"비용 확인 대기 - (.*)"), lambda m: f"비용 확인 대기 · {m.group(1)}"),
+    (re.compile(r"볼타 조회 승인"), lambda m: "볼타 조회 승인"),
+    (re.compile(r"볼타 조회 없이"), lambda m: "볼타 조회 없이 1단계 결과로 마침"),
+    (re.compile(r"2단계 시작 - (.*)"), lambda m: f"2단계 시작 · {m.group(1)}"),
+    (re.compile(r"2단계 끝 - (.*)"), lambda m: f"2단계 끝 · {m.group(1)}"),
+    (re.compile(r"멈춤: (.*)"), lambda m: f"멈춤 · {m.group(1)}"),
+    (re.compile(r"작업 종료 - 상태 done"), lambda m: "작업 완료"),
     (re.compile(r"자동 재로그인 성공|세션 연장 버튼 없음"), lambda m: "다시 로그인"),
     (re.compile(r"로그인 성공"), lambda m: "NICE BizLINE 로그인"),
     (re.compile(r"세션 연장"), lambda m: "접속 시간 연장"),
@@ -649,11 +759,49 @@ def confirm_stop(store: J.JobStore, job: dict, email: str) -> None:
         st.rerun()
 
 
+@st.dialog("볼타 조회 비용 확인")
+def confirm_cost(store: J.JobStore, job: dict, email: str) -> None:
+    job = store.get(job["id"]) or job
+    c = job.get("counts") or {}
+    est = int(job.get("cost_estimate") or 0)
+    st.write(f"조건을 통과한 {c.get('passed', 0):,}곳을 볼타에서 조회합니다. "
+             f"1건에 {BOLTA_COST}원, 최대 {_won(est)}이 듭니다.")
+    st.caption(f"{_md(job['name'])} · 입력 {c.get('total', 0):,}곳 중 {c.get('passed', 0):,}곳 통과  \n"
+               "볼타에 없는 번호는 과금되지 않아 실제 금액은 더 적을 수 있습니다. "
+               "조회를 시작한 뒤에도 멈출 수 있고, 조회한 만큼만 과금됩니다.")
+    a, b, d = st.columns(3)
+    if a.button(f"조회 진행 ({_won(est)})", use_container_width=True, key="dlg_cost_go"):
+        if store.approve(job["id"], email, run_bolta=True):
+            st.session_state["_flash"] = ("볼타 조회를 대기열에 넣었습니다.", ":material/payments:")
+        st.rerun()
+    if b.button("조회 없이 끝내기", use_container_width=True, key="dlg_cost_skip",
+                help="대표번호 없이 1단계 결과(통과한 회사 목록)만 남기고 끝냅니다."):
+        store.approve(job["id"], email, run_bolta=False)
+        st.rerun()
+    if d.button("나중에", type="primary", use_container_width=True, key="dlg_cost_later"):
+        st.rerun()
+
+
 @st.dialog("처음부터 다시 시작할까요?")
 def confirm_restart(store: J.JobStore, job: dict, email: str) -> None:
     job = store.get(job["id"]) or job
     done = _done(job)
-    st.write(f"처리한 {done:,}건과 결과 파일을 지우고 1번째 회사부터 다시 수집합니다. 되돌릴 수 없습니다.")
+    st.write(f"처리한 {done:,}건과 결과 파일을 지우고 1번째 회사부터 다시 합니다. 되돌릴 수 없습니다.")
+    if _is_v2(job):
+        spent = int((job.get("counts") or {}).get("cost") or 0)
+        if spent:
+            st.warning(f"이미 볼타에 쓴 {_won(spent)}은 돌아오지 않고, 다시 조회하면 또 과금됩니다. "
+                       "지금까지의 결과를 먼저 받아 두세요.")
+        a, b = st.columns(2)
+        if a.button("처음부터 다시 시작", icon=":material/restart_alt:", use_container_width=True,
+                    key="dlg_restart2"):
+            store.restart(job["id"], email)
+            st.session_state["_flash"] = ("처음부터 다시 하도록 대기열에 넣었습니다.",
+                                          ":material/restart_alt:")
+            st.rerun()
+        if b.button("돌아가기", type="primary", use_container_width=True, key="dlg_back2"):
+            st.rerun()
+        return
     st.caption(f"{_md(job['name'])} · 입력 {_total(job):,}건"
                + (" · 지금까지의 결과가 필요하면 먼저 받아 두세요." if done else ""))
     try:
@@ -681,9 +829,9 @@ def _template_xlsx() -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "회사목록"
-    ws.append(["회사명", "대표자명", "주소", "사업자번호"])
-    ws.append(["(주)예시회사", "홍길동", "경기도 평택시 포승읍 ...", "123-45-67890"])
-    for col, w in zip("ABCD", (24, 12, 36, 16)):
+    ws.append(["회사명", "사업자번호", "대표자명", "주소"])
+    ws.append(["(주)예시회사", "124-81-00998", "홍길동", "경기도 평택시 포승읍 ..."])
+    for col, w in zip("ABCD", (24, 16, 12, 36)):
         ws.column_dimensions[col].width = w
     buf = io.BytesIO()
     wb.save(buf)
@@ -725,15 +873,22 @@ def _render_new_job(store: J.JobStore, email: str) -> None:
         st.caption(f"회사 {len(companies):,}건")
         st.markdown("#### 2. 이렇게 읽었습니다")
         used = _column_card(columns, companies)
-        st.markdown("#### 3. 옵션")
-        narrow = _narrow_options(companies)
-        result_filter = _result_filter_options()
-
-    used_cols = [f for f in ("회사명", "대표자명", "주소", "사업자번호") if f in used]
+    n_brn = sum(1 for c in companies if valid_brn(c.get("사업자번호")))
+    if not n_brn:
+        with left:
+            st.error("사업자번호가 맞는 행이 한 건도 없습니다. 조회는 사업자번호로 합니다. "
+                     "\"사업자번호\" 열을 넣어 다시 올려 주세요.")
+        return
     with left:
-        # 옵션을 고른 바로 아래에서 등록하도록 왼쪽 열 맨 아래에 둔다
-        st.markdown("#### 4. 등록 전 확인")
-        clicked = _register_summary(jobs, len(companies), used_cols, narrow, result_filter)
+        if n_brn < len(companies):
+            st.caption(f"사업자번호가 없거나 틀린 {len(companies) - n_brn:,}건은 조회하지 않고 "
+                       "\"미발견·오류\" 시트에 남깁니다.")
+        st.markdown("#### 3. 추리는 조건 (무료)")
+        criteria = _criteria_options()
+        st.markdown("#### 4. 볼타 조회 (유료)")
+        bolta_mode, auto_limit = _bolta_options(n_brn)
+        st.markdown("#### 5. 등록 전 확인")
+        clicked = _register_summary_v2(jobs, len(companies), n_brn, criteria, bolta_mode, auto_limit)
     with right:
         _time_guide(jobs)
     if clicked:
@@ -741,9 +896,8 @@ def _render_new_job(store: J.JobStore, email: str) -> None:
         store.create(
             name=uploaded.name, input_bytes=bytes(uploaded.getbuffer()),
             owner_email=email, input_total=len(companies),
-            # match_version 2: narrow_fields 가 대조 기준 전체(사업자번호 포함)를 뜻한다
-            options={"narrow_fields": list(narrow), "match_version": 2,
-                     "result_filter": result_filter},
+            options={"engine": "v2", "criteria": criteria, "bolta_mode": bolta_mode,
+                     "auto_limit": auto_limit},
         )
         st.session_state["_flash"] = (f"작업을 등록했습니다. {_clock(wait, with_day=False)} 시작합니다.",
                                       ":material/check_circle:")
@@ -761,10 +915,11 @@ def _format_guide() -> None:
                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         cols = st.columns(4)
         cols[0].markdown("**회사명**  \n:blue[꼭 필요 · 1열]")
-        cols[1].markdown("**대표자명**  \n:gray[있으면 더 정확]")
-        cols[2].markdown("**주소**  \n:gray[있으면 더 정확]")
-        cols[3].markdown("**사업자번호**  \n:gray[있으면 더 정확]")
-        st.caption("첫 줄은 열 이름이어야 합니다. 대표자명·주소가 있으면 이름이 같은 회사를 구분할 수 있습니다.")
+        cols[1].markdown("**사업자번호**  \n:blue[꼭 필요]")
+        cols[2].markdown("**대표자명**  \n:gray[있으면 더 정확]")
+        cols[3].markdown("**주소**  \n:gray[선택]")
+        st.caption("첫 줄은 열 이름이어야 합니다. 조회는 사업자번호로 합니다. "
+                   "회사명·대표자명은 조회 결과가 같은 회사인지 확인하는 데 씁니다.")
 
 
 def _thin_rule() -> None:
@@ -776,8 +931,12 @@ def _time_guide(jobs: list[dict]) -> None:
     n_ahead, wait = _queue_wait(jobs)
     with st.container(border=True):
         st.markdown("**얼마나 걸리나요?**")
-        st.markdown("회사 1건당 20∼30초  \n:gray[100건] 약 1시간  \n:gray[2,000건] 약 하루  \n"
-                    ":gray[16,000건] 4∼5일")
+        st.markdown(f"추리기는 회사 1건당 약 {SEC_STAGE1}초  \n:gray[1,000건] {_human(1000 * SEC_STAGE1)}  \n"
+                    f":gray[10,000건] {_human(10000 * SEC_STAGE1)}  \n"
+                    f"볼타 조회는 1건당 약 {SEC_STAGE2}초")
+        _thin_rule()
+        st.markdown(f"**비용은 얼마인가요?**  \n추리기는 무료  \n볼타 조회는 1건 {BOLTA_COST}원  \n"
+                    ":gray[조건을 통과한 회사만 조회합니다]")
         _thin_rule()
         n_run = sum(1 for j in jobs if j["status"] == J.RUNNING)
         n_wait = sum(1 for j in jobs if j["status"] == J.PENDING)
@@ -805,12 +964,10 @@ def _column_card(columns: list[dict], companies: list[dict]) -> set[str]:
                     note = "이름이 달라 자동으로 맞췄습니다"
                 st.markdown(f'엑셀 열 "{orig}" → :material/check: **{field}** :gray[{note}]')
             else:
-                st.markdown(f'엑셀 열 "{orig}" → :gray[사용 안 함 · 결과에는 NICE 값이 들어갑니다]')
+                st.markdown(f'엑셀 열 "{orig}" → :gray[사용 안 함]')
         missing = [f for f in OPTIONAL_FIELDS if f not in used]
         for f in missing:
-            st.caption(f"{f} 열은 없습니다. 있으면 이름이 같은 회사를 더 정확히 구분합니다."
-                       if f != "사업자번호" else
-                       "사업자번호 열은 없습니다. 있으면 같은 회사인지 더 정확히 확인합니다.")
+            st.caption(f"{f} 열은 없습니다. 있으면 조회 결과가 같은 회사인지 더 정확히 확인합니다.")
 
         n = min(3, len(companies))
         st.markdown(f"**첫 {n}건 미리보기**")
@@ -819,7 +976,7 @@ def _column_card(columns: list[dict], companies: list[dict]) -> set[str]:
                 if f in used and any(c.get(f) for c in companies[:n])]
         st.dataframe([{k: c.get(k, "") for k in show} for c in companies[:n]],
                      hide_index=True, use_container_width=True)
-        st.caption('열을 잘못 읽었다면 열 이름을 "회사명 / 대표자명 / 주소"로 고쳐 다시 올려 주세요.')
+        st.caption('열을 잘못 읽었다면 열 이름을 "회사명 / 사업자번호 / 대표자명 / 주소"로 고쳐 다시 올려 주세요.')
     return used
 
 
@@ -870,6 +1027,84 @@ def _narrow_options(companies: list[dict], key: str = "srv_match",
                                 "사업자번호로 확정된 회사에는 적용하지 않습니다."):
                 narrow.append("주소")
     return narrow
+
+
+def _criteria_options() -> dict:
+    """1단계(무료)에서 회사를 추리는 조건."""
+    with st.container(border=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            use_emp = st.checkbox("종업원 수", value=True, key="v2_use_emp")
+            min_emp = st.number_input("종업원 (명 이상)", min_value=1, value=20,
+                                      disabled=not use_emp, key="v2_min_emp")
+        with c2:
+            use_rev = st.checkbox("매출액", value=True, key="v2_use_rev")
+            min_rev = st.number_input("매출액 (억 원 이상)", min_value=1, value=10,
+                                      disabled=not use_rev, key="v2_min_rev")
+        mode = "AND"
+        if use_emp and use_rev:
+            pick = st.radio("두 조건을", ["모두 충족", "하나만 충족"], horizontal=True, key="v2_mode")
+            mode = "OR" if pick == "하나만 충족" else "AND"
+        raw = st.text_input("업종 (선택) · 쉼표로 여러 개", key="v2_ind",
+                            placeholder="예: 소프트웨어, 제조")
+        industries = [x.strip() for x in raw.replace("，", ",").split(",") if x.strip()]
+        ind_mode = "include"
+        if industries:
+            pick = st.radio("업종 조건", ["이 업종만 남기기", "이 업종은 빼기"], horizontal=True,
+                            label_visibility="collapsed", key="v2_ind_mode")
+            ind_mode = "exclude" if pick == "이 업종은 빼기" else "include"
+        miss = st.radio("자료가 없는 회사", ["제외 (권장)", "통과시키기"], horizontal=True, key="v2_missing",
+                        help="공공데이터에 종업원 수나 매출이 없는 회사를 어떻게 할지 정합니다. "
+                             "매출은 외부감사를 받는 법인 위주로만 공개되어, 작은 회사는 자료가 없는 일이 많습니다.")
+        st.caption("휴업·폐업한 회사는 항상 뺍니다. 종업원 수는 고용보험 기준이고, 없으면 국민연금 가입자 수로 "
+                   "봅니다. 빠진 회사와 사유는 결과 파일의 \"제외\" 시트에 남습니다.")
+    return {"min_employees": int(min_emp) if use_emp else None,
+            "min_revenue_eok": int(min_rev) if use_rev else None,
+            "mode": mode, "industries": industries, "industry_mode": ind_mode,
+            "missing": "pass" if miss == "통과시키기" else "exclude"}
+
+
+def _bolta_options(n: int) -> tuple[str, int]:
+    """2단계(유료) 진행 방식. (mode, auto_limit)"""
+    labels = {"confirm": "추린 결과와 금액을 보고 정하기 (권장)",
+              "auto": "정한 금액 이하면 바로 조회하기",
+              "none": "조회하지 않기 (추린 목록만 받기)"}
+    with st.container(border=True):
+        mode = st.radio("볼타 조회", list(labels), format_func=lambda k: labels[k],
+                        label_visibility="collapsed", key="v2_bolta_mode")
+        limit = 0
+        if mode == "auto":
+            limit = int(st.number_input("이 금액 이하면 바로 조회 (원)", min_value=0, value=50_000,
+                                        step=10_000, key="v2_auto_limit"))
+            st.caption(f"{_won(limit)}이면 {limit // BOLTA_COST:,}곳까지입니다. 넘으면 확인을 기다립니다.")
+        if mode != "none":
+            st.caption(f"볼타 조회는 1건 {BOLTA_COST}원이고, 조건을 통과한 회사만 조회합니다. "
+                       f"올린 {n:,}곳이 모두 통과해도 최대 {_won(n * BOLTA_COST)}입니다.")
+        else:
+            st.caption("대표번호·주소 같은 상세 정보는 들어가지 않습니다. 나중에 볼타 조회만 따로 할 수는 없습니다.")
+    return mode, limit
+
+
+def _register_summary_v2(jobs: list[dict], n: int, n_brn: int, criteria: dict, mode: str,
+                         limit: int) -> bool:
+    from nice_bizline.app.core.funnel import Criteria
+    from nice_bizline.app.excelio.writer_v2 import criteria_text
+    n_ahead, wait = _queue_wait(jobs)
+    run = n_brn * SEC_STAGE1
+    how = {"confirm": "추린 뒤 금액을 확인하고 진행", "auto": f"{_won(limit)} 이하면 바로 진행",
+           "none": "조회 안 함"}[mode]
+    with st.container(border=True):
+        st.markdown(
+            f"회사 · **{n:,}건** :gray[(사업자번호 확인 {n_brn:,}건)]  \n"
+            f"추리는 조건 · {criteria_text(Criteria.from_dict(criteria))}  \n"
+            f"자료 없는 회사 · {'제외' if criteria['missing'] == 'exclude' else '통과'}  \n"
+            f"볼타 조회 · {how}")
+        _thin_rule()
+        start = _clock(wait) + (f" · 앞에 {n_ahead}건" if n_ahead else "")
+        st.markdown(f"시작 · {start}  \n추리기 소요 · {_human(run)}  \n**추리기 완료 · {_clock(wait + run)}**")
+        clicked = st.button("작업 등록", type="primary", use_container_width=True, key="register")
+        st.caption('등록 후 창을 닫아도 됩니다. 진행은 "작업 목록"에서 확인하세요.')
+    return clicked
 
 
 def _result_filter_options() -> dict | None:
