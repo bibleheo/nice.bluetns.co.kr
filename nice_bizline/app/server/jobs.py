@@ -391,6 +391,31 @@ class JobStore:
         job.setdefault("downloads", []).append({"email": email, "at": _ts()})
         self.save(job)
 
+    # ── 볼타 사용 금액 (달마다) ──
+    def _spend_path(self) -> str:
+        return os.path.join(os.path.dirname(self.root), "spend.json")
+
+    def spend(self) -> dict:
+        try:
+            with open(self._spend_path(), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def month_spend(self) -> int:
+        return int(self.spend().get(now_seoul().strftime("%Y-%m"), 0))
+
+    def add_spend(self, won: int) -> None:
+        if won <= 0:
+            return
+        data = self.spend()
+        key = now_seoul().strftime("%Y-%m")
+        data[key] = int(data.get(key, 0)) + int(won)
+        tmp = self._spend_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, self._spend_path())
+
     # ── 보관 기간 정리 ──
     def cleanup(self, retention_days: int = 30) -> list[str]:
         """끝난 지 retention_days 지난 작업 디렉터리를 삭제."""

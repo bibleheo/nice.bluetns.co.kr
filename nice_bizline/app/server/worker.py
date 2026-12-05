@@ -7,6 +7,8 @@
   COMMON_KEY        공공데이터포털 공통 인증키 (env_file 로만 주입; 코드·로그에 남기지 않음)
   BOLTA_API_KEY     볼타 API 키 (test_ 로 시작하면 시험 키, 과금 없음)
   BOLTA_JOB_LIMIT   작업 한 건이 볼타에 쓸 수 있는 최대 금액(원). 0 이면 한도 없음
+  BOLTA_MONTHLY_LIMIT  한 달 동안 볼타에 쓸 수 있는 최대 금액(원). 0 이면 한도 없음
+  CACHE_DAYS        조회 결과 보관 일수 (기본 30, 0 이면 끔). BOLTA_CACHE=0 이면 볼타 결과는 보관 안 함
   NICE_ID, NICE_PW  (예전 방식) 나이스비즈라인 계정
   MOCK_MODE=1       사이트 접속 없이 MockCollector 로 실행 (시험용)
   RETENTION_DAYS    끝난 작업 보관 일수 (기본 30)
@@ -202,7 +204,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 _STOP_REASON = {"quota": "외부 자료의 호출 한도에 닿아", "balance": "볼타 포인트 잔액이 부족해",
-                "budget": "정해 둔 비용 한도에 닿아"}
+                "budget": "정해 둔 비용 한도에 닿아", "monthly": "이번 달 볼타 사용 한도에 닿아"}
 
 
 def run_job_v2(store: J.JobStore, job: dict, sources=None) -> str:
@@ -244,6 +246,11 @@ def run_job_v2(store: J.JobStore, job: dict, sources=None) -> str:
         os.replace(tmp, sp)
 
     src = sources or build_sources()
+    cache_days = _env_float("CACHE_DAYS", 30)
+    if cache_days > 0:
+        from ..sources.cache import LookupCache, wrap_sources
+        cache = LookupCache(os.path.join(os.path.dirname(store.root), "cache.db"), cache_days)
+        src = wrap_sources(src, cache, bolta=os.environ.get("BOLTA_CACHE", "1") != "0")
     stop_check = lambda: store.stop_requested(job_id)       # noqa: E731
     last_save = [0.0]
 
@@ -318,10 +325,20 @@ def run_job_v2(store: J.JobStore, job: dict, sources=None) -> str:
         store.set_fields(job_id, phase="stage2")
         say("info", f"2단계 시작 - 볼타 조회 {estimate // 90}건, 예상 최대 {estimate:,}원")
         limit = opts.get("max_cost") or _env_int("BOLTA_JOB_LIMIT", 0) or None
+        monthly = _env_int("BOLTA_MONTHLY_LIMIT", 0)
+        if monthly:
+            room = state["cost"] + max(0, monthly - store.month_spend())   # 이번 달에 더 쓸 수 있는 데까지
+            limit = room if limit is None else min(limit, room)
+        before = state["cost"]
         try:
             pump(F.run_stage2(src, state, stop_check, save, max_cost=limit), "stage2")
         except F.Stop as e:
+            if e.kind == "budget" and monthly and limit == room:
+                e.reason = f"이번 달 볼타 한도 {monthly:,}원에 닿았습니다"
+                e.kind = "monthly"
             return stopped(e, "stage2", "2단계 진행 중 멈춤")
+        finally:
+            store.add_spend(state["cost"] - before)
         if F.estimate_cost(state) > 0:
             return interrupted("stage2", "2단계 진행 중 멈춤") or close(J.PAUSED, "stage2", "2단계 진행 중 멈춤")
         c = F.summary_counts(state)

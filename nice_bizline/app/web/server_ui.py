@@ -229,6 +229,9 @@ def render(cfg: dict) -> None:
         # 로그아웃은 직접 만들지 않고 포털 주소로 링크만 (같은 탭)
         st.html(f'<a class="nice-link" href="{PORTAL_LOGOUT_URL}" target="_self">로그아웃</a>')
         st.divider()
+        st.caption("이번 달 볼타 사용")
+        st.markdown(f"**{_won(store.month_spend())}**")
+        st.divider()
         st.caption("작업은 등록 순서대로 1건씩 처리합니다.")
         st.caption("조회는 서버가 대신 합니다. 탭을 닫아도 작업은 계속됩니다.")
 
@@ -666,7 +669,8 @@ def _counts_v2(job: dict) -> None:
         f"**{c.get('ambiguous', 0):,}** 확인필요 · :gray[상호·대표자가 입력과 다름, \"확인필요\" 시트]  \n"
         f"**{c.get('필터제외', 0):,}** 제외 · :gray[조건 미달·휴폐업, \"제외\" 시트에 사유]  \n"
         f"**{c.get('not_found', 0) + c.get('error', 0):,}** 미발견·오류 · :gray[번호 오류 포함, \"미발견·오류\" 시트]  \n"
-        f"**{_won(c.get('cost', 0))}** 볼타 사용 · :gray[조회 {c.get('bolta_done', 0):,}건]")
+        f"**{_won(c.get('cost', 0))}** 볼타 사용 · :gray[조회 {c.get('bolta_done', 0):,}건"
+        + (f", 그중 {c['cached']:,}건은 보관해 둔 결과라 무료" if c.get("cached") else "") + "]")
 
 
 # ── 로그 → 사람이 읽는 문장 ──

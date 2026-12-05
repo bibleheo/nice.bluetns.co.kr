@@ -311,3 +311,46 @@ class TestWorkerV2:
         assert run_job(store, store.claim_next(), {}, sources=src) == J.ERROR
         text = Path(store.log_path(job["id"])).read_text("utf-8") + store.get(job["id"])["error"]
         assert "SECRET-COMMON-KEY-123" not in text
+
+
+class TestCacheAndMonthlyLimit:
+    def test_second_job_reuses_lookups_for_free(self, tmp_path):
+        fake = Fake(emp={A: 50, B: 50}, bolta={A: detail(), B: detail("라마바")})
+        opts = {"criteria": {"min_employees": 20}, "bolta_mode": "auto", "auto_limit": 1000}
+        rows = [["가나다", A, ""], ["라마바", B, ""]]
+        store, job = _job(tmp_path, fake, opts, rows=rows)
+        assert _run(store, fake) == J.DONE
+        assert store.get(job["id"])["counts"]["cost"] == 180 and store.month_spend() == 180
+        job2 = store.create(name="b.xlsx", input_bytes=_xlsx(tmp_path, rows), owner_email=ME,
+                            options=dict(opts, engine="v2"))
+        assert _run(store, fake) == J.DONE
+        c = store.get(job2["id"])["counts"]
+        assert c["success"] == 2 and c["cost"] == 0 and c["cached"] == 2
+        assert fake.calls == {"comwel": 2, "nps": 0, "fsc": 0, "bolta": 2}   # 두 번째 작업은 호출 없음
+        assert store.month_spend() == 180
+
+    def test_errors_are_not_cached(self, tmp_path):
+        from nice_bizline.app.sources.cache import Cached, LookupCache
+        n = {"c": 0}
+
+        class S:
+            def lookup(self, b):
+                n["c"] += 1
+                if n["c"] == 1:
+                    raise RuntimeError("일시 오류")
+                return None
+        c = Cached(S(), LookupCache(str(tmp_path / "c.db")), "x", ("lookup",))
+        with pytest.raises(RuntimeError):
+            c.lookup(A)
+        assert c.lookup(A) is None and not c.last_cached
+        assert c.lookup(A) is None and c.last_cached and n["c"] == 2   # "없음"도 보관
+
+    def test_monthly_limit_pauses(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("BOLTA_MONTHLY_LIMIT", "100")
+        fake = Fake(emp={A: 50, B: 50}, bolta={A: detail(), B: detail("라마바")})
+        store, job = _job(tmp_path, fake, {"criteria": {"min_employees": 20}, "bolta_mode": "auto",
+                                           "auto_limit": 1000}, rows=[["가나다", A, ""], ["라마바", B, ""]])
+        assert _run(store, fake) == J.PAUSED
+        meta = store.get(job["id"])
+        assert "이번 달" in meta["stop_reason"] and meta["counts"]["cost"] == 90
+        assert store.month_spend() == 90

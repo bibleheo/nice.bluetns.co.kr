@@ -311,7 +311,9 @@ def run_stage2(src: Sources, state: dict, stop_check=lambda: False, save=lambda:
             rec["조회상태"], rec["볼타비고"] = NOT_FOUND, "볼타에 없는 사업자번호"
         else:
             rec.update(got)
-            if not free:
+            if getattr(src.bolta, "last_cached", False):
+                state["cached"] = state.get("cached", 0) + 1     # 보관해 둔 조회 결과 (과금 없음)
+            elif not free:
                 state["cost"] += DETAIL_COST
             rec["조회상태"], rec["볼타비고"] = _verify(state["inputs"][brn], got)
             rec["조회일시"] = now_seoul().strftime("%Y-%m-%d %H:%M:%S")
@@ -361,5 +363,6 @@ def summary_counts(state: dict) -> dict:
         "success": by(OK), "ambiguous": by(CHECK), "not_found": by(NOT_FOUND),
         "error": by(ERROR) + len(state["invalid"]), "필터제외": f["제외"],
         "passed": f["통과"], "cost": state["cost"], "bolta_done": len(state["stage2"]),
+        "cached": state.get("cached", 0),
         "funnel": f,
     }
