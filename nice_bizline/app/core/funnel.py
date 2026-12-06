@@ -244,6 +244,8 @@ def _fill_headcount(rec: dict, brn: str, q: dict, src: Sources) -> None:
             raise
         except SourceError as e:
             rec["비고"].append(f"국민연금 조회 실패: {e}")
+            if "코드 30" in str(e) or "코드 12" in str(e):
+                src.nps = None      # 권한이 없으면 이 작업에서는 더 부르지 않는다 (회사마다 같은 실패 반복 방지)
     emp = rec.get("고용보험인원")
     rec["종업원수"] = emp if emp is not None else rec.get("국민연금가입자수")
     rec["인원기준"] = "고용보험" if emp is not None else ("국민연금" if rec["종업원수"] is not None else "")

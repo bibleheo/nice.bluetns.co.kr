@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 
-from .base import DATA_GO_KR, NotConfigured, QuotaExceeded, SourceError, digits, to_int
+from .base import http_error, DATA_GO_KR, NotConfigured, QuotaExceeded, SourceError, digits, to_int
 
 URL = DATA_GO_KR + "/B490001/gySjbPstateInfoService/getGySjBoheomBsshItem"
 EMPLOYMENT, INDUSTRIAL = "2", "1"      # opaBoheomFg: 2 고용보험, 1 산재보험
@@ -27,7 +27,7 @@ class Comwel:
         if r.status_code == 429:
             raise QuotaExceeded("근로복지공단 호출 한도 초과")
         if r.status_code != 200:
-            raise SourceError(f"근로복지공단 조회 실패 (HTTP {r.status_code})")
+            raise SourceError(http_error("근로복지공단", r))
         try:
             root = ET.fromstring(r.text)
         except ET.ParseError:

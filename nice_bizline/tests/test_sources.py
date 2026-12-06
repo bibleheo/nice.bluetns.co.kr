@@ -89,3 +89,17 @@ def test_bolta_maps_profile_and_errors():
         b.detail("1")
     with pytest.raises(NotConfigured):
         b.detail("1")
+
+
+def test_gateway_reason_is_reported():
+    from nice_bizline.app.sources.nps import Nps
+    from nice_bizline.app.sources.base import SourceError
+    body = ('{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"errMsg":"SERVICE_KEY_IS_NOT_REGISTERED_ERROR",'
+            '"returnAuthMsg":"등록되지 않은 서비스키","returnReasonCode":"30"}}}')
+    with pytest.raises(SourceError) as ei:
+        Nps("k", FakeHttp(R(status=403, text=body))).lookup("1148693156", "블루")
+    assert "HTTP 403" in str(ei.value) and "코드 30" in str(ei.value) and "활용신청" in str(ei.value)
+    xml = "<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>해당 오픈API 서비스가 없거나 폐기됨</returnAuthMsg><returnReasonCode>12</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>"
+    with pytest.raises(SourceError) as ei:
+        Nps("k", FakeHttp(R(status=400, text=xml))).lookup("1148693156", "블루")
+    assert "코드 12" in str(ei.value)
