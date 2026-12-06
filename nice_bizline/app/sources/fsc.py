@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from .base import DATA_GO_KR, NotConfigured, QuotaExceeded, SourceError, digits, to_int
+from .base import http_error, DATA_GO_KR, NotConfigured, QuotaExceeded, SourceError, digits, to_int
 
 OUTLINE = DATA_GO_KR + "/1160100/service/GetCorpBasicInfoService_V2/getCorpOutline_V2"
 FINANCE = DATA_GO_KR + "/1160100/service/GetFinaStatInfoService_V2/getSummFinaStat_V2"
@@ -34,7 +34,7 @@ class Fsc:
         if r.status_code == 429:
             raise QuotaExceeded("금융위원회 호출 한도 초과")
         if r.status_code != 200:
-            raise SourceError(f"금융위원회 조회 실패 (HTTP {r.status_code})")
+            raise SourceError(http_error("금융위원회", r))
         try:
             return _items(r.json())
         except ValueError:

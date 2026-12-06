@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from ..core.matcher import _norm_company
-from .base import DATA_GO_KR, NotConfigured, QuotaExceeded, SourceError, digits, to_int
+from .base import http_error, DATA_GO_KR, NotConfigured, QuotaExceeded, SourceError, digits, to_int
 
 BASE = DATA_GO_KR + "/B552015/NpsBplcInfoInqireServiceV2"
 
@@ -34,7 +34,7 @@ class Nps:
         if r.status_code == 429:
             raise QuotaExceeded("국민연금 호출 한도 초과")
         if r.status_code != 200:
-            raise SourceError(f"국민연금 조회 실패 (HTTP {r.status_code})")
+            raise SourceError(http_error("국민연금", r))
         try:
             data = r.json()
         except ValueError:

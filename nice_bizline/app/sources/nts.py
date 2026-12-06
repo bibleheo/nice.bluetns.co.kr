@@ -1,7 +1,7 @@
 """국세청 사업자등록 상태조회 (공공데이터포털 15081808). 무료, 한 번에 100건."""
 from __future__ import annotations
 
-from .base import NotConfigured, QuotaExceeded, SourceError, digits
+from .base import http_error, NotConfigured, QuotaExceeded, SourceError, digits
 
 URL = "https://api.odcloud.kr/api/nts-businessman/v1/status"
 _STATUS = {"01": "계속사업자", "02": "휴업자", "03": "폐업자"}
@@ -27,7 +27,7 @@ class NtsStatus:
             if r.status_code == 429:
                 raise QuotaExceeded("국세청 상태조회 호출 한도 초과")
             if r.status_code != 200:
-                raise SourceError(f"국세청 상태조회 실패 (HTTP {r.status_code})")
+                raise SourceError(http_error("국세청 상태", r))
             for row in (r.json() or {}).get("data") or []:
                 code = str(row.get("b_stt_cd") or "")
                 out[digits(row.get("b_no"))] = {

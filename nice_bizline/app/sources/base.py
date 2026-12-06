@@ -31,6 +31,33 @@ class NotConfigured(SourceError):
     """인증키가 설정되지 않음."""
 
 
+# 공공데이터포털 게이트웨이 오류 코드 → 무엇을 확인할지
+_GATEWAY_HINT = {
+    "12": "서비스 주소가 없거나 폐기됨",
+    "20": "서비스 접근 거부",
+    "22": "하루 호출 한도 초과",
+    "30": "이 인증키로 활용신청(승인)된 서비스가 아님",
+    "31": "활용 기간 만료",
+    "32": "등록되지 않은 IP",
+}
+
+
+def gateway_reason(r) -> str:
+    """공공데이터포털이 돌려준 오류 이유. 예: '코드 30 등록되지 않은 서비스키: 이 인증키로 ...'"""
+    text = getattr(r, "text", "") or ""
+    code = (re.search(r'returnReasonCode"?\s*[:>]\s*"?(\d+)', text) or [None, ""])[1]
+    msg = (re.search(r'returnAuthMsg"?\s*[:>]\s*"?([^"<]+)', text) or [None, ""])[1].strip()
+    if not code and not msg:
+        return ""
+    hint = _GATEWAY_HINT.get(code, "")
+    return f"코드 {code} {msg}" + (f": {hint}" if hint else "")
+
+
+def http_error(source: str, r) -> str:
+    why = gateway_reason(r)
+    return f"{source} 조회 실패 (HTTP {r.status_code}" + (f", {why})" if why else ")")
+
+
 def digits(s) -> str:
     return re.sub(r"\D", "", str(s or ""))
 
