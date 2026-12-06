@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 
 MASK = "***"
-_ENV_KEYS = ("NICE_PW", "NICE_ID")
+_ENV_KEYS = ("NICE_PW", "NICE_ID", "COMMON_KEY", "DART_KEY", "BOLTA_API_KEY")
 _MIN_LEN = 3            # 너무 짧은 값은 일반 글자와 겹쳐 오탐이 많아 가리지 않는다
 
 

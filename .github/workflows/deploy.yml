@@ -8,7 +8,10 @@
 #   DEPLOY_KNOWN_HOSTS  서버 호스트 키 한 줄 (포털 팀이 전달; ssh-keyscan 결과)
 #   DEPLOY_HOST         서버 주소 (IP 또는 호스트명)
 #   DEPLOY_USER         배포 계정 (포털이 만들어 주는 계정, 예: nice)
-#   NICE_ID, NICE_PW 나이스비즈라인 계정 (nice-worker 전용 .env 로 기록)
+#   COMMON_KEY          공공데이터포털 공통 인증키 (국세청·근로복지공단·국민연금·금융위)
+#   BOLTA_API_KEY       볼타 API 키 (test_ 로 시작하면 시험 키)
+#   NICE_ID, NICE_PW    (예전 방식, 없어도 됨) 나이스비즈라인 계정
+#   모두 nice-worker 전용 .env 로만 기록한다
 # 선택 Variables:
 #   NCP_DEPLOY_DIR   배포 디렉터리 (기본 /srv/nice.bluetns.co.kr)
 name: Deploy to NCP
@@ -75,9 +78,12 @@ jobs:
         env:
           NICE_ID: ${{ secrets.NICE_ID }}
           NICE_PW: ${{ secrets.NICE_PW }}
+          COMMON_KEY: ${{ secrets.COMMON_KEY }}
+          BOLTA_API_KEY: ${{ secrets.BOLTA_API_KEY }}
         run: |
           # 값은 stdin 으로만 전달 (원격 명령줄·로그에 남지 않음)
-          printf 'NICE_ID=%s\nNICE_PW=%s\n' "$NICE_ID" "$NICE_PW" \
+          printf 'NICE_ID=%s\nNICE_PW=%s\nCOMMON_KEY=%s\nBOLTA_API_KEY=%s\n' \
+            "$NICE_ID" "$NICE_PW" "$COMMON_KEY" "$BOLTA_API_KEY" \
             | ssh $SSH_OPTS "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
                 "umask 077 && cat > '$DEPLOY_DIR/.env'"
 

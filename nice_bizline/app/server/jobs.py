@@ -31,8 +31,9 @@ STOPPED = "stopped"      # 안전 정지(재개 가능 상태로 종료)
 CANCELED = "canceled"
 PAUSED = "paused"        # 사용자가 일시정지 (이어서 재개 가능, 자동 재시작 안 함)
 ERROR = "error"
+AWAITING = "awaiting"    # 1단계(무료 추리기)가 끝나 볼타 조회 비용 확인을 기다림
 
-FINISHED = (DONE, STOPPED, CANCELED, PAUSED, ERROR)
+FINISHED = (DONE, STOPPED, CANCELED, PAUSED, ERROR, AWAITING)
 
 # 안전 정지된 작업을 서버가 스스로 다시 시작하기까지 기다리는 시간(분). 0 이면 끔.
 AUTO_RESUME_MIN = int(os.environ.get("AUTO_RESUME_MIN", "10") or 0)
@@ -76,6 +77,9 @@ class JobStore:
 
     def input_path(self, job_id: str) -> str:
         return os.path.join(self.job_dir(job_id), "input.xlsx")
+
+    def state_path(self, job_id: str) -> str:
+        return os.path.join(self.job_dir(job_id), "state.json")
 
     def result_path(self, job_id: str) -> str:
         return os.path.join(self.job_dir(job_id), "result.xlsx")
@@ -180,6 +184,36 @@ class JobStore:
             job["stop_reason"] = str(stop_reason)[:200]
         self.save(job)
 
+    def set_fields(self, job_id: str, **fields) -> None:
+        job = self.get(job_id)
+        if job:
+            job.update(fields)
+            self.save(job)
+
+    def approve(self, job_id: str, email: str, run_bolta: bool = True) -> bool:
+        """비용 확인 대기 중인 작업을 진행시킨다. 본인 작업만 가능.
+
+        run_bolta=True  볼타 조회(유료)를 승인하고 대기열에 넣는다.
+        run_bolta=False 볼타 조회 없이 1단계 결과로 끝낸다.
+        """
+        job = self.get(job_id)
+        if not job or job.get("owner_email") != email or job["status"] != AWAITING:
+            return False
+        self._clear_flags(job_id)
+        if run_bolta:
+            job["approved"] = {"by": email, "at": _ts(), "estimate": job.get("cost_estimate", 0)}
+            job["status"] = PENDING
+            job["finished_at"] = None
+        else:
+            job["skip_bolta"] = True
+            job["status"] = DONE
+            job["phase"] = "done"
+            job["finished_at"] = _ts()
+        self.save(job)
+        self.append_log(job_id, f"{now_seoul().strftime('%m-%d %H:%M:%S')}  [info] "
+                        + ("볼타 조회 승인" if run_bolta else "볼타 조회 없이 1단계 결과로 마침"))
+        return True
+
     def set_input_total(self, job_id: str, total: int) -> None:
         """예전 작업(input_total 없이 등록됨)에 입력 회사 수를 채운다."""
         job = self.get(job_id)
@@ -275,7 +309,7 @@ class JobStore:
             return False
         self._clear_flags(job_id)
         base, _ = os.path.splitext(self.input_path(job_id))
-        for p in (base + ".progress.json", self.result_path(job_id)):
+        for p in (base + ".progress.json", self.result_path(job_id), self.state_path(job_id)):
             try:
                 os.remove(p)
             except OSError:
@@ -288,8 +322,8 @@ class JobStore:
         job["error"] = ""
         job["counts"] = {}
         job["progress"] = {"current": 0, "total": 0, "name": ""}
-        job.pop("stop_reason", None)
-        job.pop("auto_resume", None)
+        for k in ("stop_reason", "auto_resume", "phase", "approved", "skip_bolta", "cost_estimate"):
+            job.pop(k, None)
         job.setdefault("restarted", []).append(_ts())
         self.save(job)
         self.append_log(job_id, f"{now_seoul().strftime('%m-%d %H:%M:%S')}  [info] 처음부터 다시 시작 "
@@ -356,6 +390,31 @@ class JobStore:
             return
         job.setdefault("downloads", []).append({"email": email, "at": _ts()})
         self.save(job)
+
+    # ── 볼타 사용 금액 (달마다) ──
+    def _spend_path(self) -> str:
+        return os.path.join(os.path.dirname(self.root), "spend.json")
+
+    def spend(self) -> dict:
+        try:
+            with open(self._spend_path(), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def month_spend(self) -> int:
+        return int(self.spend().get(now_seoul().strftime("%Y-%m"), 0))
+
+    def add_spend(self, won: int) -> None:
+        if won <= 0:
+            return
+        data = self.spend()
+        key = now_seoul().strftime("%Y-%m")
+        data[key] = int(data.get(key, 0)) + int(won)
+        tmp = self._spend_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, self._spend_path())
 
     # ── 보관 기간 정리 ──
     def cleanup(self, retention_days: int = 30) -> list[str]:
