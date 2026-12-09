@@ -24,6 +24,7 @@ from nice_bizline.app.core.timeutil import now_seoul
 from nice_bizline.app.excelio.reader import (inspect_columns,
                                              read_company_list)
 from nice_bizline.app.server import jobs as J
+from nice_bizline.app.web import theme as T
 from nice_bizline.app.sources.base import valid_brn
 
 PORTAL_URL = "https://portal.bluetns.co.kr/"
@@ -215,33 +216,30 @@ def _queue_wait(jobs: list[dict]) -> tuple[int, int]:
 
 # ──────────────────────────────── 페이지 ────────────────────────────────
 def render(cfg: dict) -> None:
+    st.html(T.page_css())
+    st.html(T.THEME_SCRIPT, unsafe_allow_javascript=True)
     email = current_email()
     if not email:
-        st.error("포털을 통해 접속해 주세요. (인증 정보가 없습니다)")
+        _state_box("포털을 통해 접속해 주세요.", "로그인 정보가 없습니다. 포털에서 이 서비스를 다시 열어 주세요.",
+                    kind="error")
         st.stop()
 
-    store = _store()
-    jobs = store.list()
-
-    with st.sidebar:
-        st.caption("로그인")
-        st.markdown(f"**{email}**")
-        # 로그아웃은 직접 만들지 않고 포털 주소로 링크만 (같은 탭)
-        st.html(f'<a class="nice-link" href="{PORTAL_LOGOUT_URL}" target="_self">로그아웃</a>')
-        st.divider()
-        st.caption("이번 달 볼타 사용")
-        st.markdown(f"**{_won(store.month_spend())}**")
-        st.divider()
-        st.caption("작업은 등록 순서대로 1건씩 처리합니다.")
-        st.caption("조회는 서버가 대신 합니다. 탭을 닫아도 작업은 계속됩니다.")
+    try:
+        store = _store()
+        jobs = store.list()
+    except OSError:
+        st.html(header_html(email))
+        _state_box("작업 목록을 불러오지 못했습니다.", "서버 저장 공간에 연결할 수 없습니다. 잠시 뒤 다시 시도하고, "
+                   "계속되면 관리자에게 알려 주세요.", kind="error")
+        st.button("다시 시도", icon=":material/refresh:", type="primary", key="retry_store")
+        st.stop()
 
     flash = st.session_state.pop("_flash", None)
     if flash:
         st.toast(flash[0], icon=flash[1])
 
-    st.html(header_html())
-    st.caption("회사 명단 엑셀을 올리면 공공데이터로 큰 회사만 추린 뒤, 볼타에서 대표번호와 상세 정보를 "
-               "받아 TM 리스트로 돌려드립니다.")
+    st.html(header_html(email))
+    st.html(kpi_html(jobs, email, store.month_spend()))
 
     # 탭 전환 요청은 탭 위젯을 만들기 전에만 반영할 수 있다
     goto = st.session_state.pop("_goto_tab", None)
@@ -251,35 +249,52 @@ def render(cfg: dict) -> None:
     with tab_jobs:
         render_job_list(store, email)
     with tab_new:
-        _render_new_job(store, email)
-    # 모바일에서는 사이드바가 접혀 있어 본문 아래에도 둔다 (같은 탭으로 이동)
-    st.html(f'<div class="nice-foot"><a class="nice-link" href="{PORTAL_URL}" target="_self">포털로 이동</a>'
-            f' · <a class="nice-link" href="{PORTAL_LOGOUT_URL}" target="_self">로그아웃</a></div>')
+        try:
+            _render_new_job(store, email)
+        except Exception as e:                              # 화면 오류가 앱 전체를 멈추지 않게
+            _state_box("이 화면을 그리다 문제가 생겼습니다.", "올린 파일은 저장되지 않았습니다. "
+                       "새로 고침한 뒤 다시 올려 주세요.", kind="error")
+            st.caption(f"오류 내용: {_md(type(e).__name__)}")
+    st.html('<div class="n-foot">작업은 등록 순서대로 1건씩 처리합니다. 탭을 닫아도 서버에서 계속됩니다. '
+            f'결과 파일은 {RETENTION_DAYS}일 동안 보관합니다.</div>')
 
 
-# ── 헤더: 포털 공통 "포털로 이동" 버튼 규격 ──
-_HEADER_CSS = """
-<style>
-.nice-header{display:flex;align-items:center;gap:16px;flex-wrap:nowrap;margin:0 0 4px}
-.nice-portal-btn{display:inline-flex;align-items:center;gap:8px;box-sizing:border-box;height:36px;
-  padding:0 12px 0 7px;border:1px solid #e2e5ea;border-radius:10px;background:#fff;color:#1F2329;
-  font-size:14px;font-weight:600;line-height:1;text-decoration:none;white-space:nowrap;flex:none}
-.nice-portal-btn:hover{background:#F4F5F7;color:#1F2329;text-decoration:none}
-.nice-portal-btn:focus-visible{outline:2px solid #2F5FA8;outline-offset:2px}
-.nice-portal-btn img{width:22px;height:22px;flex:none;display:block}
-.nice-app-name{margin:0;padding:0;font-size:28px;font-weight:700;line-height:1.2;color:#1F2329}
-.nice-link,.nice-link:visited{color:#5B6270;font-size:14px;text-decoration:underline}
-.nice-foot{color:#5B6270;font-size:14px}
-@media (max-width:640px){
-  .nice-portal-btn{height:44px}
-  .nice-app-name{font-size:22px}
-}
-@media (max-width:360px){
-  .nice-portal-btn{padding:0 10px}
-  .nice-portal-btn .nice-portal-text{display:none}
-}
-</style>
-"""
+def _state_box(title: str, body: str, kind: str = "info") -> None:
+    """빈 상태·오류 상태 공통 상자."""
+    icon = {"error": ":material/error:", "empty": ":material/inbox:"}.get(kind, ":material/info:")
+    text = f"**{title}**  \n{body}"
+    if kind == "error":
+        st.error(text, icon=icon)
+    else:
+        with st.container(border=True):
+            st.html(f'<div class="n-state"><div class="t">{title}</div>{body}</div>')
+
+
+def kpi_html(jobs: list[dict], email: str, month_spend: int) -> str:
+    """요약 카드 4개: 진행 중, 확인이 필요한 내 작업, 이번 달 끝난 작업, 이번 달 볼타 사용."""
+    run = sum(1 for j in jobs if j["status"] == J.RUNNING)
+    wait = sum(1 for j in jobs if j["status"] == J.PENDING)
+    attn = sum(1 for j in jobs if j.get("owner_email") == email
+               and j["status"] in (J.AWAITING, J.STOPPED, J.PAUSED, J.ERROR))
+    month = now_seoul().strftime("%Y-%m")
+    done = sum(1 for j in jobs if j["status"] == J.DONE and (j.get("finished_at") or "").startswith(month))
+
+    def card(k, v, small="", cls=""):
+        return (f'<div class="n-kpi {cls}"><div class="k">{k}</div>'
+                f'<div class="v">{v}{f"<small>{small}</small>" if small else ""}</div></div>')
+    return ('<div class="n-kpis">'
+            + card("진행 중", f"{run}", f"대기 {wait}")
+            + card("확인이 필요한 내 작업", f"{attn}", "건", "attn" if attn else "")
+            + card("이번 달 끝난 작업", f"{done}", "건")
+            + card("이번 달 볼타 사용", f"{month_spend:,}", "원")
+            + "</div>")
+
+
+def _step(num: int, title: str, hint: str = "", tag: str = "", paid: bool = False) -> None:
+    """등록 단계 제목."""
+    t = f'<span class="n-tag{" paid" if paid else ""}">{tag}</span>' if tag else ""
+    st.html(f'<div class="n-step"><div class="num">{num}</div><div><h3>{title}{t}</h3>'
+            + (f"<p>{hint}</p>" if hint else "") + "</div></div>")
 
 
 def _portal_symbol_img() -> str:
@@ -296,18 +311,19 @@ def _portal_symbol_img() -> str:
     return f'<img src="data:image/svg+xml;base64,{b64}" alt="" width="22" height="22">'
 
 
-def header_html() -> str:
-    """앱 헤더: 맨 왼쪽 '포털로 이동' 버튼(심볼 22px + 문구), 그 오른쪽 앱 이름.
-    같은 탭에서 포털로 이동한다 (새 탭 금지). 좁은 화면에서는 심볼만, aria-label 유지.
-    target 속성은 st.html 정리기가 지우지만, 없으면 기본이 같은 탭이라 동작은 같다."""
+def header_html(email: str = "") -> str:
+    """머리말: 왼쪽 '포털로 이동'(포털 공통 규격) + 앱 이름과 한 줄 설명, 오른쪽 사용자·화면 모드·로그아웃.
+    같은 탭에서 포털로 이동한다 (새 탭 금지)."""
+    import html as _h
+    user = (f'<span class="n-email"><b>{_h.escape(email)}</b></span>' if email else "")
     return (
-        _HEADER_CSS
-        + '<div class="nice-header">'
-        + f'<a class="nice-portal-btn" href="{PORTAL_URL}" target="_self" aria-label="포털로 이동">'
-        + _portal_symbol_img()
-        + '<span class="nice-portal-text">포털로 이동</span></a>'
-        + f'<h1 class="nice-app-name">{APP_NAME}</h1>'
-        + "</div>"
+        '<div class="n-top"><div class="n-brand">'
+        + f'<a class="n-portal" href="{PORTAL_URL}" target="_self" aria-label="포털로 이동">'
+        + _portal_symbol_img() + '<span class="n-portal-text">포털로 이동</span></a>'
+        + f'<div style="min-width:0"><h1 class="n-title">{APP_NAME}</h1>'
+        + '<p class="n-sub">공공데이터로 큰 회사를 먼저 추리고, 볼타에서 대표번호를 받아 TM 리스트를 만듭니다.</p></div>'
+        + '</div><div class="n-user">' + user + T.mode_switch_html()
+        + f'<a class="n-link" href="{PORTAL_LOGOUT_URL}" target="_self">로그아웃</a></div></div>'
     )
 
 
@@ -327,20 +343,28 @@ def render_job_list(store: J.JobStore, email: str) -> None:
     mine = [j for j in jobs if j.get("owner_email") == email]
     names = {"mine": f"내 작업 {len(mine)}", "all": f"전체 {len(jobs)}"}
     # 선택값은 고정('mine'/'all'), 건수는 표시에만 → 건수가 바뀌어도 선택 유지
-    scope_key = st.segmented_control(
-        "보기", ["mine", "all"], default="mine", required=True,
-        format_func=lambda k: names[k], label_visibility="collapsed", key="scope") or "mine"
-    n_run = sum(1 for j in jobs if j["status"] == J.RUNNING)
-    n_wait = sum(1 for j in jobs if j["status"] == J.PENDING)
-    st.caption(f"지금 서버 **{n_run}** 실행 중 · **{n_wait}** 대기 · 5초마다 새로고침 · "
-               f"끝난 작업은 {RETENTION_DAYS}일 뒤 자동 삭제")
-
+    bar_l, bar_r = st.columns([4, 1], vertical_alignment="center")
+    with bar_l:
+        scope_key = st.segmented_control(
+            "보기", ["mine", "all"], default="mine", required=True,
+            format_func=lambda k: names[k], label_visibility="collapsed", key="scope") or "mine"
     shown = mine if scope_key == "mine" else jobs
+    if shown:
+        with bar_r, st.container(horizontal=True, horizontal_alignment="right"):
+            if st.button("새 작업 등록", icon=":material/add:", key="bar_new", width="content"):
+                _go_to_new_tab()
+    st.caption("5초마다 새로 고칩니다.")
+
     if not shown:
         with st.container(border=True):
-            st.markdown(":material/inbox: **아직 등록한 작업이 없습니다.**")
-            st.caption('"새 작업 등록"에서 회사 명단 엑셀을 올려 주세요.')
-            if st.button("새 작업 등록", type="primary", key="empty_new"):
+            st.html('<div class="n-state"><div class="t">아직 등록한 작업이 없습니다</div>'
+                    '회사 명단 엑셀을 올리면 이렇게 진행됩니다.<br>'
+                    '<ol class="n-flow"><li>공공데이터로 조건에 맞는 회사만 무료로 추립니다</li>'
+                    '<li>추린 결과와 금액을 보고 볼타 조회를 정합니다</li>'
+                    '<li>대표번호가 담긴 TM 리스트 엑셀을 받습니다</li></ol></div>')
+            _, mid, _ = st.columns([1, 1, 1])
+            if mid.button("첫 작업 등록하기", type="primary", icon=":material/upload_file:",
+                          key="empty_new", use_container_width=True):
                 _go_to_new_tab()
         return
 
@@ -352,10 +376,12 @@ def render_job_list(store: J.JobStore, email: str) -> None:
             group.sort(key=lambda j: j["id"], reverse=True)
         else:
             group.sort(key=lambda j: (statuses.index(j["status"]), j["id"]))
-        suffix = f" :gray[{RETENTION_DAYS}일 보관]" if title == "끝난 작업" else ""
-        st.markdown(f"**{title} · {len(group)}**{suffix}")
-        for job in group:
-            _job_row(store, jobs, job, email)
+        note = {"끝난 작업": f"{RETENTION_DAYS}일 보관", "확인이 필요한 작업": "버튼을 눌러 다음 단계로 진행하세요"}
+        st.html(f'<div class="n-group">{title} · {len(group)}<span>{note.get(title, "")}</span></div>')
+        key = {"끝난 작업": "grid_done", "확인이 필요한 작업": "grid_attention"}.get(title)
+        with st.container(key=key) if key else st.container():
+            for job in group:
+                _job_row(store, jobs, job, email)
 
     if scope_key == "all" and any(j.get("owner_email") != email for j in shown):
         st.caption("다른 사람의 작업은 순서 확인용입니다. 취소·재개·결과 받기는 올린 사람만 할 수 있습니다.")
@@ -774,7 +800,7 @@ def confirm_cost(store: J.JobStore, job: dict, email: str) -> None:
                "볼타에 없는 번호는 과금되지 않아 실제 금액은 더 적을 수 있습니다. "
                "조회를 시작한 뒤에도 멈출 수 있고, 조회한 만큼만 과금됩니다.")
     a, b, d = st.columns(3)
-    if a.button(f"조회 진행 ({_won(est)})", use_container_width=True, key="dlg_cost_go"):
+    if a.button(f"조회 진행 ({_won(est)})", type="primary", use_container_width=True, key="dlg_cost_go"):
         if store.approve(job["id"], email, run_bolta=True):
             st.session_state["_flash"] = ("볼타 조회를 대기열에 넣었습니다.", ":material/payments:")
         st.rerun()
@@ -782,7 +808,7 @@ def confirm_cost(store: J.JobStore, job: dict, email: str) -> None:
                 help="대표번호 없이 1단계 결과(통과한 회사 목록)만 남기고 끝냅니다."):
         store.approve(job["id"], email, run_bolta=False)
         st.rerun()
-    if d.button("나중에", type="primary", use_container_width=True, key="dlg_cost_later"):
+    if d.button("나중에", use_container_width=True, key="dlg_cost_later"):
         st.rerun()
 
 
@@ -845,55 +871,60 @@ def _template_xlsx() -> bytes:
 def _render_new_job(store: J.JobStore, email: str) -> None:
     jobs = store.list()
     up_key = f"upload_{st.session_state.get('_upload_gen', 0)}"
-    left, right = st.columns([1.7, 1], gap="large")
+    left, right = st.columns([1.75, 1], gap="large")
 
     with left:
-        st.markdown("#### 1. 회사 명단 엑셀 올리기")
+        _step(1, "회사 명단 엑셀 올리기", "회사명과 사업자번호가 있는 .xlsx 파일 한 개")
         uploaded = st.file_uploader(
-            "파일 선택 · 또는 여기에 끌어 놓기 · .xlsx 한 개", type=["xlsx"], key=up_key)
+            "파일 선택 · 또는 여기에 끌어 놓기 · .xlsx 한 개", type=["xlsx"], key=up_key,
+            label_visibility="collapsed")
 
     if uploaded is None:
         with left:
             _format_guide()
-        with right:
+        with right, st.container(key="reg_aside"):
             _time_guide(jobs)
         return
 
-    tmp = Path(tempfile.gettempdir()) / f"preview_{uploaded.file_id}.xlsx"
-    tmp.write_bytes(uploaded.getbuffer())
-    try:
-        companies = read_company_list(str(tmp))
-        columns = inspect_columns(str(tmp))
-    except Exception:
+    with left, st.spinner("엑셀을 읽는 중입니다…"):
+        tmp = Path(tempfile.gettempdir()) / f"preview_{uploaded.file_id}.xlsx"
+        tmp.write_bytes(uploaded.getbuffer())
+        try:
+            companies = read_company_list(str(tmp))
+            columns = inspect_columns(str(tmp))
+        except Exception:
+            companies, columns = None, None
+    if companies is None:
         with left:
-            st.error("엑셀(.xlsx) 파일만 올릴 수 있습니다. 파일이 열리는지 확인해 주세요.")
+            st.error("**엑셀을 읽지 못했습니다.**  \n.xlsx 파일인지, 엑셀에서 열리는지 확인한 뒤 다시 올려 주세요.",
+                     icon=":material/error:")
         return
     if not companies:
         with left:
-            st.error("회사 이름이 한 건도 없습니다. 파일 내용을 확인해 주세요.")
+            st.error("**회사 이름이 한 건도 없습니다.**  \n첫 줄이 열 이름이고, 둘째 줄부터 회사가 있는지 확인해 주세요.",
+                     icon=":material/error:")
         return
 
-    with left:
-        st.caption(f"회사 {len(companies):,}건")
-        st.markdown("#### 2. 이렇게 읽었습니다")
-        used = _column_card(columns, companies)
     n_brn = sum(1 for c in companies if valid_brn(c.get("사업자번호")))
+    with left:
+        _step(2, "이렇게 읽었습니다", f"회사 {len(companies):,}건 · 사업자번호 확인 {n_brn:,}건")
+        _column_card(columns, companies)
     if not n_brn:
         with left:
-            st.error("사업자번호가 맞는 행이 한 건도 없습니다. 조회는 사업자번호로 합니다. "
-                     "\"사업자번호\" 열을 넣어 다시 올려 주세요.")
+            st.error("**사업자번호가 맞는 행이 한 건도 없습니다.**  \n조회는 사업자번호로 합니다. "
+                     "\"사업자번호\" 열을 넣어 다시 올려 주세요.", icon=":material/error:")
         return
     with left:
         if n_brn < len(companies):
             st.caption(f"사업자번호가 없거나 틀린 {len(companies) - n_brn:,}건은 조회하지 않고 "
-                       "\"미발견·오류\" 시트에 남깁니다.")
-        st.markdown("#### 3. 추리는 조건 (무료)")
+                       "결과 파일의 \"미발견·오류\" 시트에 남깁니다.")
+        _step(3, "추리는 조건", "공공데이터로 조건에 맞는 회사만 남깁니다", tag="무료")
         criteria = _criteria_options()
-        st.markdown("#### 4. 볼타 조회 (유료)")
+        _step(4, "볼타 조회", "남은 회사의 대표번호·주소 같은 상세 정보를 받습니다", tag="1건 90원", paid=True)
         bolta_mode, auto_limit = _bolta_options(n_brn)
-        st.markdown("#### 5. 등록 전 확인")
+    with right, st.container(key="reg_aside"):
+        st.html('<div class="n-group">등록 전 확인</div>')
         clicked = _register_summary_v2(jobs, len(companies), n_brn, criteria, bolta_mode, auto_limit)
-    with right:
         _time_guide(jobs)
     if clicked:
         n_ahead, wait = _queue_wait(jobs)
@@ -928,7 +959,7 @@ def _format_guide() -> None:
 
 def _thin_rule() -> None:
     """카드 안 구분선. st.divider 는 위아래 여백이 커서 카드 안에 빈 줄이 생긴다."""
-    st.html('<hr style="margin:2px 0;border:none;border-top:1px solid #DFE2E7">')
+    st.html('<hr class="n-hr">')
 
 
 def _time_guide(jobs: list[dict]) -> None:
@@ -978,8 +1009,7 @@ def _column_card(columns: list[dict], companies: list[dict]) -> set[str]:
         # 미리보기는 실제로 쓰는 열만 (사용 안 하는 열은 위 목록에서 이미 안내)
         show = [f for f in ("회사명", "대표자명", "주소", "사업자번호")
                 if f in used and any(c.get(f) for c in companies[:n])]
-        st.dataframe([{k: c.get(k, "") for k in show} for c in companies[:n]],
-                     hide_index=True, use_container_width=True)
+        st.html(T.table_html(show, [{k: c.get(k, "") for k in show} for c in companies[:n]]))
         st.caption('열을 잘못 읽었다면 열 이름을 "회사명 / 사업자번호 / 대표자명 / 주소"로 고쳐 다시 올려 주세요.')
     return used
 
@@ -1057,9 +1087,8 @@ def _criteria_options() -> dict:
             pick = st.radio("업종 조건", ["이 업종만 남기기", "이 업종은 빼기"], horizontal=True,
                             label_visibility="collapsed", key="v2_ind_mode")
             ind_mode = "exclude" if pick == "이 업종은 빼기" else "include"
-        miss = st.radio("자료가 없는 회사", ["제외 (권장)", "통과시키기"], horizontal=True, key="v2_missing",
-                        help="공공데이터에 종업원 수나 매출이 없는 회사를 어떻게 할지 정합니다. "
-                             "매출은 외부감사를 받는 법인 위주로만 공개되어, 작은 회사는 자료가 없는 일이 많습니다.")
+        miss = st.radio("자료가 없는 회사", ["제외 (권장)", "통과시키기"], horizontal=True, key="v2_missing")
+        st.caption("매출은 외부감사를 받는 법인 위주로만 공개되어, 작은 회사는 자료가 없는 일이 많습니다.")
         st.caption("휴업·폐업한 회사는 항상 뺍니다. 종업원 수는 고용보험 기준이고, 없으면 국민연금 가입자 수로 "
                    "봅니다. 빠진 회사와 사유는 결과 파일의 \"제외\" 시트에 남습니다.")
     return {"min_employees": int(min_emp) if use_emp else None,
@@ -1102,7 +1131,8 @@ def _register_summary_v2(jobs: list[dict], n: int, n_brn: int, criteria: dict, m
             f"회사 · **{n:,}건** :gray[(사업자번호 확인 {n_brn:,}건)]  \n"
             f"추리는 조건 · {criteria_text(Criteria.from_dict(criteria))}  \n"
             f"자료 없는 회사 · {'제외' if criteria['missing'] == 'exclude' else '통과'}  \n"
-            f"볼타 조회 · {how}")
+            f"볼타 조회 · {how}"
+            + ("" if mode == "none" else f"  \n볼타 비용 · 최대 {_won(n_brn * BOLTA_COST)} :gray[(모두 통과할 때)]"))
         _thin_rule()
         start = _clock(wait) + (f" · 앞에 {n_ahead}건" if n_ahead else "")
         st.markdown(f"시작 · {start}  \n추리기 소요 · {_human(run)}  \n**추리기 완료 · {_clock(wait + run)}**")

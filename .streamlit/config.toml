@@ -15,16 +15,33 @@ gatherUsageStats = false
 [client]
 toolbarMode = "minimal"         # 오른쪽 위 Deploy 메뉴 숨김
 
-# 디자인 시안 v1 테마. 주 색은 임시값 — 포털 주 색이 확정되면 primaryColor 만 바꾼다.
+# 디자인 시스템 v2 테마. 라이트·다크 두 가지를 두면 기기 설정(시스템)을 자동으로 따른다.
+# 색 값은 nice_bizline/app/web/theme.py 의 TOKENS 와 같아야 한다 (대비 4.5:1 이상을 테스트로 검사).
 [theme]
-base = "light"
-primaryColor = "#2F5FA8"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F4F5F7"
-textColor = "#1F2329"
-borderColor = "#DFE2E7"
-baseRadius = "8px"
+baseRadius = "10px"
+buttonRadius = "8px"
+baseFontSize = 16
 font = "Pretendard, sans-serif"
+headingFont = "Pretendard, sans-serif"
+showWidgetBorder = true
+
+[theme.light]
+primaryColor = "#2456A6"
+backgroundColor = "#F5F6F8"
+secondaryBackgroundColor = "#EEF1F5"
+textColor = "#191C21"
+linkColor = "#1F4E9A"
+borderColor = "#D9DEE5"
+dataframeHeaderBackgroundColor = "#EEF1F5"
+
+[theme.dark]
+primaryColor = "#3B6FC2"
+backgroundColor = "#15171B"
+secondaryBackgroundColor = "#272B31"
+textColor = "#E8EAED"
+linkColor = "#8DB5F5"
+borderColor = "#363B44"
+dataframeHeaderBackgroundColor = "#272B31"
 
 # 글꼴: Pretendard (SIL Open Font License 1.1, static/Pretendard-LICENSE.txt)
 [[theme.fontFaces]]
