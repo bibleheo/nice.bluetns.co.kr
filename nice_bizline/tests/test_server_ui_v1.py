@@ -206,7 +206,7 @@ class TestPortalHeader:
         assert 'aria-label="포털로 이동"' in html            # 심볼만 보일 때도 이름 유지
         assert ">포털로 이동</span>" in html                  # 문구 고정
         # 버튼이 앱 이름보다 앞(왼쪽)
-        assert html.index("nice-portal-btn") < html.index("nice-app-name")
+        assert html.index("n-portal") < html.index("n-title")
 
     def test_symbol_bundled_without_metadata(self):
         import base64
@@ -218,7 +218,9 @@ class TestPortalHeader:
         assert "portal.bluetns.co.kr" not in img              # 포털 주소에서 불러오지 않음
 
     def test_spec_sizes_in_css(self):
-        css = self.ui._HEADER_CSS
+        from nice_bizline.app.web import theme
+        css = theme.page_css()
         assert "height:36px" in css and "height:44px" in css
-        assert "border-radius:10px" in css and "1px solid #e2e5ea" in css
+        assert "border-radius:10px" in css and "1px solid var(--n-portal-border)" in css
+        assert theme.TOKENS["light"]["portal-border"].lower() == "#e2e5ea"
         assert "width:22px;height:22px" in css
